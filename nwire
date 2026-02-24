@@ -1,0 +1,853 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2312  # Allow command substitution in test expressions
+set -euo pipefail
+
+VERSION="1.1.1"
+
+# Constants
+readonly WG_PORT=51820
+readonly WG_KEEPALIVE=25
+readonly NORD_DNS_FALLBACK="103.86.96.100"
+readonly API_TIMEOUT=30
+readonly HANDSHAKE_WAIT=2
+readonly IP_CHECK_TIMEOUT=3
+readonly MIN_TOKEN_LENGTH=32
+readonly DISCONNECT_WAIT_ITERATIONS=20
+readonly DISCONNECT_WAIT_SLEEP=0.1
+# Pre-computed split-tunnel AllowedIPs (0.0.0.0/0 minus RFC1918, loopback, link-local, multicast)
+readonly SPLIT_TUNNEL_ALLOWED_IPS="0.0.0.0/5, 8.0.0.0/7, 11.0.0.0/8, 12.0.0.0/6, 16.0.0.0/4, 32.0.0.0/3, 64.0.0.0/3, 96.0.0.0/4, 112.0.0.0/5, 120.0.0.0/6, 124.0.0.0/7, 126.0.0.0/8, 128.0.0.0/3, 160.0.0.0/5, 168.0.0.0/8, 169.0.0.0/9, 169.128.0.0/10, 169.192.0.0/11, 169.224.0.0/12, 169.240.0.0/13, 169.248.0.0/14, 169.252.0.0/15, 169.255.0.0/16, 170.0.0.0/7, 172.0.0.0/12, 172.32.0.0/11, 172.64.0.0/10, 172.128.0.0/9, 173.0.0.0/8, 174.0.0.0/7, 176.0.0.0/4, 192.0.0.0/9, 192.128.0.0/11, 192.160.0.0/13, 192.169.0.0/16, 192.170.0.0/15, 192.172.0.0/14, 192.176.0.0/12, 192.192.0.0/10, 193.0.0.0/8, 194.0.0.0/7, 196.0.0.0/6, 200.0.0.0/5, 208.0.0.0/4, 240.0.0.0/4"
+
+# Defaults
+COUNTRY_CODE=""
+CITY=""
+DNS_SERVER="dns.papacasper.com"
+DNS_FORCE=0
+TUNNEL_NAME="NordVPN"
+VERBOSE=0
+QUIET=0
+STATUS_JSON=0
+
+# Paths
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nwire"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/nwire"
+TOKEN_FILE="$CONFIG_DIR/token"
+CONFIG_FILE="$CONFIG_DIR/nwire.conf"
+WG_DIR="$CONFIG_DIR/wireguard"
+CONFIG_PATH="$WG_DIR/${TUNNEL_NAME}.conf"
+
+# Colors
+if [[ -t 1 ]]; then
+  RED=$'\033[0;31m'
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[0;33m'
+  BLUE=$'\033[0;34m'
+  RESET=$'\033[0m'
+else
+  RED="" GREEN="" YELLOW="" BLUE="" RESET=""
+fi
+
+log_info()    { [[ ${QUIET:-0} -eq 1 ]] && return 0; printf "%s[INFO]%s %s\n" "$BLUE" "$RESET" "$*" >&2; }
+log_warn()    { printf "%s[WARN]%s %s\n" "$YELLOW" "$RESET" "$*" >&2; }
+log_error()   { printf "%s[ERROR]%s %s\n" "$RED" "$RESET" "$*" >&2; }
+log_success() { [[ ${QUIET:-0} -eq 1 ]] && return 0; printf "%s[OK]%s %s\n" "$GREEN" "$RESET" "$*" >&2; }
+log_verbose() { [[ $VERBOSE -eq 1 ]] && printf "[VERBOSE] %s\n" "$*" >&2 || true; }
+
+die() { log_error "$*"; exit 1; }
+
+# Signal handling for graceful cleanup
+cleanup_on_signal() {
+  log_warn "Interrupted by user (Ctrl+C)"
+  # Don't auto-disconnect - user may want to keep connection
+  exit 130
+}
+trap cleanup_on_signal SIGINT SIGTERM
+
+usage() {
+  cat <<'EOF'
+Usage: nwire [options]
+
+NordVPN WireGuard client with smart city search and split-tunneling.
+
+Options:
+  --country CODE       Two-letter country code (optional if --city is provided)
+  --city NAME          City name (auto-detects country, supports fuzzy matching)
+  --dns HOST           DNS server (default: dns.papacasper.com)
+  --force-dns          Route DNS outside VPN and disable fallback (may leak DNS)
+  --disconnect         Disconnect VPN
+  --status             Show VPN status
+  --json               JSON output for --status
+  -q, --quiet          Suppress info/success logs (errors still shown)
+  -v, --verbose        Verbose output
+  -V, --version        Show version
+  -h, --help           Show help
+
+Smart City Features:
+  - Auto-detects country from city name
+  - Fuzzy matching for typos (e.g., "seatle" -> "seattle")
+  - Geographic fallback (e.g., "portland" -> nearest city "seattle")
+
+Examples:
+  nwire --city london              # Auto-detects GB
+  nwire --city seatle              # Fuzzy match to "seattle"
+  nwire --city portland            # Finds nearest: Seattle
+  nwire --country us --city dallas # Explicit country (faster)
+
+Configuration File:
+  ~/.config/nwire/nwire.conf (optional)
+    COUNTRY_CODE=us
+    CITY=seattle
+    DNS_SERVER=dns.papacasper.com
+    DNS_FORCE=0
+    VERBOSE=0
+
+Features:
+  - Minimal PostUp/PreDown hooks for route protection
+  - Split-tunnel by default (AllowedIPs excludes local networks)
+  - Automatic endpoint route protection
+  - Simplified DNS management
+  - Secure token storage and validation
+EOF
+}
+
+ensure_dirs() {
+  mkdir -p "$CONFIG_DIR" "$CACHE_DIR" "$WG_DIR"
+  chmod 700 "$CONFIG_DIR" "$WG_DIR"
+}
+
+load_config() {
+  if [[ -f "$CONFIG_FILE" ]]; then
+    log_verbose "Loading config from $CONFIG_FILE"
+    # Source config file safely - only allow specific variables
+    # shellcheck disable=SC1090
+    while IFS='=' read -r key value; do
+      # Skip comments and empty lines
+      [[ "$key" =~ ^[[:space:]]*# ]] && continue
+      [[ -z "$key" ]] && continue
+      # Remove leading/trailing whitespace
+      key="${key#"${key%%[![:space:]]*}"}"
+      key="${key%"${key##*[![:space:]]}"}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      # Remove quotes from value
+      value="${value%\"}"
+      value="${value#\"}"
+      value="${value%\'}"
+      value="${value#\'}"
+      # Only set allowed variables
+      case "$key" in
+        COUNTRY_CODE|CITY|DNS_SERVER|DNS_FORCE|VERBOSE)
+          printf -v "$key" '%s' "$value"
+          log_verbose "Config: $key=$value"
+          ;;
+      esac
+    done < "$CONFIG_FILE"
+  fi
+}
+
+resolve_ip() {
+  local host="$1"
+  if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "$host"
+    return 0
+  fi
+  getent ahostsv4 "$host" 2>/dev/null | awk '{print $1; exit}' | grep -v '^$' && return 0
+  dig +short A "$host" 2>/dev/null | head -1 | grep -v '^$' && return 0
+  return 1
+}
+
+validate_token() {
+  local token="$1"
+  # NordVPN tokens are typically long alphanumeric strings with underscores/hyphens
+  if [[ ${#token} -lt $MIN_TOKEN_LENGTH ]]; then
+    die "Token too short (minimum $MIN_TOKEN_LENGTH characters)"
+  fi
+  if [[ ! "$token" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    die "Invalid token format (only alphanumeric, underscore, and hyphen allowed)"
+  fi
+}
+
+validate_ipv4() {
+  local ip="$1" label="${2:-IP}"
+  local octet='(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)'
+  if [[ ! "$ip" =~ ^${octet}\.${octet}\.${octet}\.${octet}$ ]]; then
+    die "Invalid $label address: $ip"
+  fi
+}
+
+get_token() {
+  local token
+  if [[ -n "${NWIRE_TOKEN:-}" ]]; then
+    validate_token "$NWIRE_TOKEN"
+    echo "$NWIRE_TOKEN"
+    return 0
+  fi
+
+  if [[ -f "$TOKEN_FILE" ]]; then
+    token="$(head -n 1 "$TOKEN_FILE")"
+    validate_token "$token"
+    echo "$token"
+    return 0
+  fi
+  printf "Enter NordVPN access token: "
+  read -r -s token
+  printf "\n"
+  [[ -n "$token" ]] || die "Empty token"
+  validate_token "$token"
+  printf "%s\n" "$token" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  log_success "Token saved"
+  echo "$token"
+}
+
+api_get() {
+  local url="$1"
+  local auth="${2:-}"
+  local args=(-g -fsS --max-time "$API_TIMEOUT" -H "Accept: application/json" -A "nwire/${VERSION}")
+  [[ -n "$auth" ]] && args+=(-H "Authorization: $auth")
+
+  local out
+  if ! out="$(curl "${args[@]}" "$url")"; then
+    die "Failed to reach NordVPN API: $url"
+  fi
+  printf '%s\n' "$out"
+}
+
+normalize_city() {
+  echo "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[[:space:]_]+/-/g; s/[^a-z0-9-]+//g; s/--+/-/g; s/^-|-$//g'
+}
+
+countries_json() {
+  local cache="$CACHE_DIR/nord_countries.json"
+
+  if [[ -f "$cache" ]] && [[ -n "$(find "$cache" -mmin -1440 2>/dev/null)" ]]; then
+    log_verbose "Using cached countries metadata"
+    cat "$cache"
+    return 0
+  fi
+
+  log_verbose "Fetching fresh countries metadata"
+  local data
+  data="$(api_get "https://api.nordvpn.com/v1/servers/countries")"
+  printf '%s\n' "$data" >"$cache" || true
+  printf '%s\n' "$data"
+}
+
+smart_city_search() {
+  local query="$1"
+  local countries="$2"
+  local query_norm
+  query_norm="$(normalize_city "$query")"
+
+  python3 -c '
+import json
+import sys
+
+query = sys.argv[1]
+query_norm = sys.argv[2]
+countries = json.load(sys.stdin)
+
+results = []
+
+# Search all countries for exact matches first
+for country in countries:
+    country_code = country.get("code", "")
+    for city in country.get("cities", []):
+        city_name = city.get("name", "")
+        city_dns = city.get("dns_name", "")
+        city_id = city.get("id", 0)
+        city_lat = city.get("latitude", 0)
+        city_lon = city.get("longitude", 0)
+
+        # Normalize city name for comparison
+        city_norm = city_name.lower().replace(" ", "-").replace("_", "-")
+        city_norm = "".join(c for c in city_norm if c.isalnum() or c == "-")
+
+        # Exact match (normalized)
+        if query_norm == city_norm or query_norm == city_dns:
+            results.append({
+                "country_code": country_code,
+                "city_name": city_name,
+                "city_id": city_id,
+                "city_lat": city_lat,
+                "city_lon": city_lon,
+                "match_type": "exact",
+                "distance": 0,
+                "server_count": city.get("serverCount", 0)
+            })
+
+# If no exact matches, do fuzzy matching
+if not results:
+    for country in countries:
+        country_code = country.get("code", "")
+        for city in country.get("cities", []):
+            city_name = city.get("name", "")
+            city_dns = city.get("dns_name", "")
+            city_id = city.get("id", 0)
+            city_lat = city.get("latitude", 0)
+            city_lon = city.get("longitude", 0)
+
+            city_norm = city_name.lower().replace(" ", "-").replace("_", "-")
+            city_norm = "".join(c for c in city_norm if c.isalnum() or c == "-")
+
+            # Calculate string similarity
+            if query_norm in city_norm or city_norm in query_norm:
+                results.append({
+                    "country_code": country_code,
+                    "city_name": city_name,
+                    "city_id": city_id,
+                    "city_lat": city_lat,
+                    "city_lon": city_lon,
+                    "match_type": "fuzzy",
+                    "distance": 1,
+                    "server_count": city.get("serverCount", 0)
+                })
+
+if results:
+    # Sort by match quality, then by server count
+    results.sort(key=lambda x: (x["distance"], -x["server_count"]))
+    print(json.dumps(results[0]))
+else:
+    print("")
+' "$query" "$query_norm" <<< "$countries"
+}
+
+find_nearest_city() {
+  local query="$1"
+  local countries="$2"
+
+  log_verbose "No match found for '$query', searching for nearest city..."
+
+  python3 -c '
+import json
+import math
+import sys
+import urllib.request
+import urllib.parse
+
+query = sys.argv[1]
+version = sys.argv[2]
+countries = json.load(sys.stdin)
+
+def geocode(place):
+    """Lookup coordinates for a place name using Nominatim (OpenStreetMap)."""
+    try:
+        url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode({
+            "q": place,
+            "format": "json",
+            "limit": 1
+        })
+        req = urllib.request.Request(url, headers={"User-Agent": f"nwire/{version}"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.load(resp)
+            if data:
+                return float(data[0]["lat"]), float(data[0]["lon"])
+    except Exception:
+        pass
+    return None, None
+
+def haversine(lat1, lon1, lat2, lon2):
+    """Calculate distance in miles between two lat/lon points."""
+    R = 3959  # Earth radius in miles
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi/2)**2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda/2)**2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+    return R * c
+
+# Get query coordinates via geocoding
+query_lat, query_lon = geocode(query)
+
+if query_lat is None or query_lon is None:
+    # Could not geocode; output empty so caller can handle
+    print("")
+    sys.exit(0)
+
+# Find nearest city in NordVPN'\''s list
+best_city = None
+min_distance = float("inf")
+
+for country in countries:
+    for city in country.get("cities", []):
+        city_lat = city.get("latitude", 0)
+        city_lon = city.get("longitude", 0)
+
+        if city_lat == 0 and city_lon == 0:
+            continue
+
+        distance = haversine(query_lat, query_lon, city_lat, city_lon)
+
+        if distance < min_distance:
+            min_distance = distance
+            best_city = {
+                "country_code": country["code"],
+                "city_name": city["name"],
+                "city_id": city["id"],
+                "city_lat": city_lat,
+                "city_lon": city_lon,
+                "match_type": "nearest",
+                "distance": int(distance),
+                "server_count": city.get("serverCount", 0)
+            }
+
+if best_city:
+    print(json.dumps(best_city))
+else:
+    print("")
+' "$query" "$VERSION" <<< "$countries"
+}
+
+get_country_id_from_countries() {
+  local countries="$1"
+  local code="$2"
+  local code_up
+  code_up="$(echo "$code" | tr '[:lower:]' '[:upper:]')"
+  python3 -c '
+import json, sys
+countries = json.load(sys.stdin)
+code = sys.argv[1]
+for c in countries:
+    if c.get("code") == code:
+        print(c.get("id", ""))
+        break
+' "$code_up" <<< "$countries"
+}
+
+get_city_id_from_countries() {
+  local countries="$1"
+  local code="$2"
+  local city_raw="$3"
+
+  local code_up city_norm
+  code_up="$(echo "$code" | tr '[:lower:]' '[:upper:]')"
+  city_norm="$(normalize_city "$city_raw")"
+
+  python3 -c '
+import json, sys
+countries = json.load(sys.stdin)
+code = sys.argv[1]
+city_norm = sys.argv[2]
+
+for country in countries:
+    if country.get("code") == code:
+        for city in country.get("cities", []):
+            dns_name = city.get("dns_name", "").lower()
+            name_norm = city["name"].lower().replace(" ", "-").replace("_", "-")
+            name_norm = "".join(c for c in name_norm if c.isalnum() or c == "-")
+
+            if dns_name == city_norm or name_norm == city_norm:
+                print(city.get("id", ""))
+                sys.exit(0)
+' "$code_up" "$city_norm" <<< "$countries"
+}
+
+get_servers_recommendations() {
+  local token="$1"
+  local country_id="$2"
+  local city_id="${3:-}"
+
+  local url="https://api.nordvpn.com/v1/servers/recommendations?filters[servers_technologies][identifier]=wireguard_udp&filters[country_id]=${country_id}&limit=20"
+  if [[ -n "$city_id" ]]; then
+    url="${url}&filters[country_city_id]=${city_id}"
+  fi
+
+  api_get "$url" "Bearer $token"
+}
+
+get_credentials() {
+  local token="$1"
+  local auth
+  auth="$(printf 'token:%s' "$token" | base64 | tr -d '\n')"
+  api_get "https://api.nordvpn.com/v1/users/services/credentials" "Basic $auth"
+}
+
+select_first_server() {
+  local servers_json="$1"
+  echo "$servers_json" | python3 -c "import json, sys; servers = json.load(sys.stdin); print(json.dumps(servers[0]) if servers else '')"
+}
+
+is_connected() {
+  ip link show "$TUNNEL_NAME" &>/dev/null
+}
+
+disconnect_tunnel() {
+  if ! is_connected; then
+    return 0
+  fi
+
+  log_info "Disconnecting existing tunnel ($TUNNEL_NAME)"
+
+  # Clean disconnect using wg-quick
+  local _wg_target
+  if [[ -f "$CONFIG_PATH" ]]; then
+    _wg_target="$CONFIG_PATH"
+  else
+    _wg_target="$TUNNEL_NAME"
+  fi
+  if [[ ${QUIET:-0} -eq 1 ]]; then
+    sudo wg-quick down "$_wg_target" &>/dev/null || true
+  else
+    sudo wg-quick down "$_wg_target" 2>/dev/null || true
+  fi
+
+  # Wait for interface to go down
+  local i
+  for ((i=0; i<DISCONNECT_WAIT_ITERATIONS; i++)); do
+    is_connected || return 0
+    sleep "$DISCONNECT_WAIT_SLEEP"
+  done
+
+  # Force cleanup if needed
+  log_warn "Interface still up, forcing cleanup"
+  sudo ip link del dev "$TUNNEL_NAME" 2>/dev/null || true
+
+  if is_connected; then
+    die "Tunnel '$TUNNEL_NAME' is still up after cleanup"
+  fi
+}
+
+get_default_route() {
+  local out
+  out="$(ip route show default 0.0.0.0/0 2>/dev/null | awk '{print $3, $5; exit}')"
+  [[ -n "$out" ]] || return 1
+  echo "$out"
+}
+
+build_config() {
+  local creds="$1" server="$2" dns_ip="$3" default_gw="$4" default_iface="$5" dns_force="${6:-0}"
+
+  local private_key public_key endpoint vpn_ip station
+  local _creds_out _server_out
+
+  _creds_out="$(echo "$creds" | python3 -c "import json, sys
+c = json.load(sys.stdin)
+print(c.get('nordlynx_private_key', ''))
+print(c.get('ip_address', '10.5.0.2'))
+")"
+  { read -r private_key; read -r vpn_ip; } <<< "$_creds_out"
+
+  _server_out="$(echo "$server" | python3 -c "import json, sys
+s = json.load(sys.stdin)
+pk = ''
+for tech in s.get('technologies', []):
+    if tech.get('identifier') == 'wireguard_udp':
+        for meta in tech.get('metadata', []):
+            if meta.get('name') == 'public_key':
+                pk = meta.get('value', '')
+                break
+        break
+print(pk)
+print(s.get('station', s.get('ips', [{}])[0].get('ip', '')))
+print(s.get('hostname', s.get('name', s.get('station', 'unknown'))))
+")"
+  { read -r public_key; read -r endpoint; read -r station; } <<< "$_server_out"
+
+  [[ -n "$private_key" && "$private_key" != "null" ]] || die "Missing private key"
+  [[ -n "$public_key" && "$public_key" != "null" ]] || die "Missing server public key"
+  [[ -n "$endpoint" ]] || die "Missing endpoint"
+  validate_ipv4 "$endpoint" "endpoint"
+  validate_ipv4 "$dns_ip" "DNS"
+
+  log_verbose "AllowedIPs: $SPLIT_TUNNEL_ALLOWED_IPS"
+
+  local post_up pre_down
+  post_up="ip route add ${endpoint}/32 via ${default_gw} dev ${default_iface} || true"
+  pre_down="ip route del ${endpoint}/32 via ${default_gw} dev ${default_iface} || true"
+  if [[ "$dns_force" -eq 1 && "$dns_ip" != "$endpoint" ]]; then
+    post_up+="; ip route add ${dns_ip}/32 via ${default_gw} dev ${default_iface} || true"
+    pre_down+="; ip route del ${dns_ip}/32 via ${default_gw} dev ${default_iface} || true"
+  fi
+
+  cat <<EOF
+# nwire ${VERSION} - ${station}
+# Split-tunnel configuration (local networks excluded)
+[Interface]
+PrivateKey = ${private_key}
+Address = ${vpn_ip}/32
+DNS = ${dns_ip}
+PostUp = ${post_up}
+PreDown = ${pre_down}
+
+[Peer]
+PublicKey = ${public_key}
+AllowedIPs = ${SPLIT_TUNNEL_ALLOWED_IPS}
+Endpoint = ${endpoint}:${WG_PORT}
+PersistentKeepalive = ${WG_KEEPALIVE}
+EOF
+}
+
+connect() {
+  # Always disconnect first
+  disconnect_tunnel
+
+  log_info "Getting token"
+  local token
+  token="$(get_token)"
+
+  log_info "Fetching country/city metadata"
+  local countries
+  countries="$(countries_json)"
+
+  local country_id="" city_id=""
+  local resolved_country="" resolved_city=""
+
+  # Smart city resolution
+  if [[ -n "$CITY" ]]; then
+    log_verbose "Smart city search for: $CITY"
+
+    local match_result
+    match_result="$(smart_city_search "$CITY" "$countries")"
+
+    if [[ -n "$match_result" ]]; then
+      local match_type _mr_out
+      _mr_out="$(echo "$match_result" | python3 -c "import json, sys
+d = json.load(sys.stdin)
+print(d.get('country_code', ''))
+print(d.get('city_name', ''))
+print(d.get('city_id', ''))
+print(d.get('match_type', ''))
+")"
+      { read -r resolved_country; read -r resolved_city; read -r city_id; read -r match_type; } <<< "$_mr_out"
+
+      if [[ "$match_type" == "exact" ]]; then
+        log_info "Found: $resolved_city ($resolved_country)"
+      elif [[ "$match_type" == "fuzzy" ]]; then
+        log_warn "Fuzzy match: '$CITY' -> '$resolved_city' ($resolved_country)"
+      fi
+
+      if [[ -z "$COUNTRY_CODE" ]]; then
+        COUNTRY_CODE="$resolved_country"
+        log_verbose "Auto-detected country: $COUNTRY_CODE"
+      fi
+    else
+      log_warn "City '$CITY' not found in NordVPN cities"
+      match_result="$(find_nearest_city "$CITY" "$countries")"
+
+      if [[ -n "$match_result" ]]; then
+        local distance _nr_out
+        _nr_out="$(echo "$match_result" | python3 -c "import json, sys
+d = json.load(sys.stdin)
+print(d.get('country_code', ''))
+print(d.get('city_name', ''))
+print(d.get('city_id', ''))
+print(d.get('distance', 0))
+")"
+        { read -r resolved_country; read -r resolved_city; read -r city_id; read -r distance; } <<< "$_nr_out"
+
+        log_warn "Using nearest available city: $resolved_city ($resolved_country) - ~${distance} miles away"
+
+        if [[ -z "$COUNTRY_CODE" ]]; then
+          COUNTRY_CODE="$resolved_country"
+        fi
+      else
+        die "Could not find any suitable city match for '$CITY'"
+      fi
+    fi
+  fi
+
+  # Get country ID
+  if [[ -z "$COUNTRY_CODE" ]]; then
+    COUNTRY_CODE="us"
+    log_verbose "Using default country: US"
+  fi
+
+  country_id="$(get_country_id_from_countries "$countries" "$COUNTRY_CODE")"
+  [[ -n "$country_id" ]] || die "Country '$COUNTRY_CODE' not found"
+
+  # Get city ID if city specified but not yet resolved
+  if [[ -n "$CITY" && -z "$city_id" ]]; then
+    city_id="$(get_city_id_from_countries "$countries" "$COUNTRY_CODE" "$CITY" || true)"
+    if [[ -z "$city_id" ]]; then
+      log_error "City '$CITY' not found for country '$COUNTRY_CODE'"
+      exit 1
+    fi
+  fi
+
+  log_info "Fetching servers for ${COUNTRY_CODE}${CITY:+ (city: ${resolved_city:-$CITY})}"
+  local servers
+  servers="$(get_servers_recommendations "$token" "$country_id" "$city_id")"
+
+  local server
+  server="$(select_first_server "$servers")"
+  [[ -n "$server" ]] || die "No servers returned. Try again."
+
+  local hostname="unknown" city_selected="unknown"
+  local _sv_out
+  if _sv_out="$(echo "$server" | python3 -c "import json, sys
+s = json.load(sys.stdin)
+print(s.get('hostname', s.get('name', 'unknown')))
+try:
+    city = s['locations'][0]['country']['city']
+    print(city.get('name', city.get('dns_name', 'unknown')))
+except Exception:
+    print('unknown')
+" 2>/dev/null)"; then
+    { read -r hostname; read -r city_selected; } <<< "$_sv_out"
+  fi
+
+  log_info "Selected: ${hostname} (${city_selected})"
+
+  log_info "Getting credentials"
+  local creds
+  creds="$(get_credentials "$token")"
+
+  # Get default gateway and interface for endpoint route protection
+  local default_gw="" default_iface=""
+  local route_info
+  if route_info="$(get_default_route)"; then
+    read -r default_gw default_iface <<< "$route_info"
+    log_verbose "Default route: $default_gw via $default_iface"
+  else
+    die "Cannot determine default route. Is your internet connection working?"
+  fi
+
+  # Resolve DNS to IPv4
+  local dns_ip="$DNS_SERVER"
+  if ! dns_ip="$(resolve_ip "$DNS_SERVER")"; then
+    if [[ "$DNS_FORCE" -eq 1 ]]; then
+      die "Cannot resolve $DNS_SERVER and --force-dns is set"
+    fi
+    log_warn "Cannot resolve $DNS_SERVER, using NordVPN DNS"
+    dns_ip="$NORD_DNS_FALLBACK"
+  fi
+  log_verbose "DNS: $dns_ip"
+  if [[ "$DNS_FORCE" -eq 1 ]]; then
+    log_warn "DNS force enabled: routing $dns_ip outside VPN (DNS leak risk)"
+  fi
+
+  # Write config
+  local config
+  config="$(build_config "$creds" "$server" "$dns_ip" "$default_gw" "$default_iface" "$DNS_FORCE")"
+  printf "%s\n" "$config" > "$CONFIG_PATH"
+  chmod 600 "$CONFIG_PATH"
+  log_success "Config written to $CONFIG_PATH"
+
+  log_info "Connecting..."
+  if [[ ${QUIET:-0} -eq 1 ]]; then
+    sudo wg-quick up "$CONFIG_PATH" &>/dev/null
+  else
+    sudo wg-quick up "$CONFIG_PATH"
+  fi
+
+  # Verify handshake
+  sleep "$HANDSHAKE_WAIT"
+  local hs
+  hs="$(sudo wg show "$TUNNEL_NAME" latest-handshakes 2>/dev/null | awk '{print $2; exit}' || true)"
+  if [[ -n "${hs:-}" && "${hs:-0}" -gt 0 ]]; then
+    log_success "Connected to $hostname"
+  else
+    log_warn "Handshake pending... (may still be fine)"
+  fi
+
+  # Show public IP
+  local new_ip
+  if new_ip="$(timeout "$IP_CHECK_TIMEOUT" curl -fsS --max-time "$IP_CHECK_TIMEOUT" \
+    "https://api.nordvpn.com/v1/helpers/ips/insights" 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin).get('ip',''))" 2>/dev/null \
+    || true)"; then
+    if [[ -n "$new_ip" ]]; then
+      log_info "Public IP: $new_ip"
+    fi
+  fi
+}
+
+disconnect() {
+  if is_connected; then
+    disconnect_tunnel
+    log_success "Disconnected"
+  else
+    log_info "Not connected"
+  fi
+}
+
+status() {
+  local connected=0
+  if is_connected; then
+    connected=1
+  fi
+
+  local ip=""
+  ip="$(timeout "$IP_CHECK_TIMEOUT" curl -fsS --max-time "$IP_CHECK_TIMEOUT" \
+    "https://api.nordvpn.com/v1/helpers/ips/insights" 2>/dev/null \
+    | python3 -c "import json,sys; print(json.load(sys.stdin).get('ip',''))" 2>/dev/null \
+    || true)"
+
+  if [[ ${STATUS_JSON:-0} -eq 1 ]]; then
+    if [[ -n "$ip" ]]; then
+      printf '{"connected":%s,"tunnel":"%s","public_ip":"%s"}\n' "$connected" "$TUNNEL_NAME" "$ip"
+    else
+      printf '{"connected":%s,"tunnel":"%s","public_ip":null}\n' "$connected" "$TUNNEL_NAME"
+    fi
+    return 0
+  fi
+
+  echo ""
+  if [[ $connected -eq 1 ]]; then
+    echo "Status: Connected"
+    sudo wg show "$TUNNEL_NAME" || true
+  else
+    echo "Status: Disconnected"
+  fi
+  echo ""
+
+  if [[ -n "$ip" ]]; then
+    echo "Public IP: $ip"
+  fi
+}
+
+# Load configuration file before parsing args (args will override config)
+ensure_dirs
+load_config
+
+# Parse args
+ACTION="connect"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --country|-c) COUNTRY_CODE="$2"; shift 2 ;;
+    --city) CITY="$2"; shift 2 ;;
+    --dns) DNS_SERVER="$2"; shift 2 ;;
+    --force-dns) DNS_FORCE=1; shift ;;
+    --disconnect|-d) ACTION="disconnect"; shift ;;
+    --status|-s) ACTION="status"; shift ;;
+    --json) STATUS_JSON=1; shift ;;
+    -q|--quiet) QUIET=1; shift ;;
+    -v|--verbose) VERBOSE=1; shift ;;
+    -V|--version) echo "nwire ${VERSION}"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "Unknown option: $1" ;;
+  esac
+done
+
+# Check dependencies
+check_dependency() {
+  local cmd="$1"
+  local pkg="$2"
+  if ! command -v "$cmd" &>/dev/null; then
+    log_error "Missing required command: $cmd"
+    if [[ -n "$pkg" ]]; then
+      log_error "Install with: sudo apt install $pkg  (Debian/Ubuntu)"
+      log_error "         or: sudo dnf install $pkg  (Fedora/RHEL)"
+      log_error "         or: sudo pacman -S $pkg   (Arch)"
+    fi
+    exit 1
+  fi
+}
+
+check_dependency curl curl
+check_dependency python3 python3
+check_dependency wg wireguard-tools
+check_dependency wg-quick wireguard-tools
+check_dependency ip iproute2
+check_dependency sudo sudo
+check_dependency timeout coreutils
+
+case "$ACTION" in
+  connect) connect ;;
+  disconnect) disconnect ;;
+  status) status ;;
+  *) die "Unknown action" ;;
+esac
+
+exit 0
